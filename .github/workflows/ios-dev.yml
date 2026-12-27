@@ -1,0 +1,35 @@
+name: iOS dev
+
+on:
+  push:
+    branches: [dev]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ios-dev
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: macos-26-intel
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build SwanStation-15.ipa
+        run: |
+          rc=0
+          sh ios/build.sh > build.txt 2>&1 || rc=$?
+          tail -n 100 build.txt
+          if [ "$rc" != 0 ]; then
+            echo "::error title=iOS build failed::$(grep -E 'error:|Error [0-9]|Undefined|ld:' build.txt | head -n 60 | cut -c1-240 | sed 's/%/%25/g' | awk '{ printf "%s%%0A", $0 }')"
+          fi
+          exit "$rc"
+      - name: Publish dev prerelease (ipa only)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view dev >/dev/null 2>&1 || gh release create dev --prerelease --title dev --notes "SwanStation-15 dev"
+          gh release upload dev build/SwanStation-15.ipa --clobber

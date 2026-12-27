@@ -165,6 +165,18 @@ else ifeq ($(platform), osx)
       LDFLAGS  += $(TARGET_RULE)
    endif
 
+# iOS (SwanStation-15): static library the app links in, Metal renderer.
+else ifeq ($(platform), ios)
+   TARGET         := $(TARGET_NAME)_libretro_ios.a
+   STATIC_LINKING := 1
+   CPU_ARCH       := aarch64
+   WITH_RECOMPILER   := 1
+   WITH_MMAP_FASTMEM := 1
+   HAVE_METAL     := 1
+   IOS_SDK := $(shell xcrun --sdk iphoneos --show-sdk-path)
+   FLAGS += -target arm64-apple-ios15.6 -isysroot $(IOS_SDK) -DHAVE_METAL=1
+   LDFLAGS += -target arm64-apple-ios15.6 -isysroot $(IOS_SDK)
+
 # Windows (MinGW / MSYS2 / cross gcc)
 else ifeq ($(platform), win)
    TARGET  := $(TARGET_NAME)_libretro.dll
@@ -268,7 +280,7 @@ INCFLAGS := \
 # system has none. Apple's end at OpenGL 4.1, before what the renderer names:
 # there the bundled ones are taken instead, under Apple's file names.
 ifeq ($(IS_WINDOWS),0)
-ifeq ($(platform), osx)
+ifneq (,$(filter osx ios,$(platform)))
    INCFLAGS += -I$(GL_HEADERS_DIR)/apple -I$(GL_HEADERS_DIR)/include
 else
    INCFLAGS += -idirafter $(GL_HEADERS_DIR)/include
@@ -544,7 +556,7 @@ FLAGS  += $(INCFLAGS)
 CFLAGS += $(FLAGS) -std=gnu11
 
 # Use semantic interposition off everywhere except Apple, mirroring CMake.
-ifneq ($(platform), osx)
+ifeq (,$(filter osx ios,$(platform)))
    CFLAGS += -fno-semantic-interposition
 endif
 
