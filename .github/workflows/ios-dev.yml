@@ -37,6 +37,7 @@ jobs:
           otool -l /tmp/SwanStation-15-bin | grep -Eq 'minos[[:space:]]+15\.2([[:space:]]|$)'
           ls -l build/SwanStation-15.ipa
       - name: Publish dev prerelease (ipa only)
+        if: github.ref == 'refs/heads/dev'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

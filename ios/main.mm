@@ -8,9 +8,11 @@
 #import <UIKit/UIKit.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
+#import <QuartzCore/CATransaction.h>
 #import <AudioToolbox/AudioToolbox.h>
 #import <GameController/GameController.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#include <math.h>
 #include <string.h>
 #include <stdarg.h>
 #include "../dep/libretro-common/include/libretro.h"
@@ -51,7 +53,7 @@ static void AudioCallback(void *, AudioQueueRef q, AudioQueueBufferRef buf) {
   buf->mAudioDataByteSize = frames * 4;
   AudioQueueEnqueueBuffer(q, buf, 0, NULL);
 }
-static void AudioStart(double rate) {
+static void AudioPrepare(double rate) {
   if (g_queue) return;
   AudioStreamBasicDescription fmt = {};
   fmt.mSampleRate = rate > 0 ? rate : 44100;
@@ -65,7 +67,6 @@ static void AudioStart(double rate) {
     AudioQueueAllocateBuffer(g_queue, kAudioFrames * 4, &buf);
     AudioCallback(NULL, g_queue, buf);
   }
-  AudioQueueStart(g_queue, NULL);
 }
 static size_t AudioBatch(const int16_t *data, size_t frames) {
   for (size_t i = 0; i < frames * 2; i++) {
@@ -123,27 +124,39 @@ static int16_t InputState(unsigned port, unsigned device, unsigned index, unsign
 @interface MetalView : UIView
 @property (nonatomic, strong) id<MTLDevice> device;
 @property (nonatomic, strong) id<MTLCommandQueue> queue;
+@property (nonatomic, strong) CAMetalLayer *picture;
 @property (nonatomic, strong) id<MTLTexture> frameTexture;
 @property (nonatomic, strong) id<MTLRenderPipelineState> pipeline;
-@property (nonatomic, strong) id<MTLSamplerState> sampler;
-@property (nonatomic) unsigned frameWidth, frameHeight;
-- (void)present;
+@property (nonatomic, strong) MTLRenderPassDescriptor *pass;
+@property (nonatomic, strong) id<MTLTexture> uploadTexture;
+@property (nonatomic, strong) id<MTLCommandBuffer> uploadReader;
+@property (nonatomic) MTLPixelFormat uploadFormat;
+@property (nonatomic) CGSize frameSize;
+@property (nonatomic) BOOL needsPresent;
+- (void)presentIfNeeded;
 - (void)uploadPixels:(const void *)data width:(unsigned)w height:(unsigned)h pitch:(size_t)pitch;
 @end
 @implementation MetalView
-+ (Class)layerClass { return [CAMetalLayer class]; }
 - (instancetype)initWithFrame:(CGRect)frame {
   if ((self = [super initWithFrame:frame])) {
     self.device = MTLCreateSystemDefaultDevice();
     self.queue = [self.device newCommandQueue];
-    CAMetalLayer *layer = (CAMetalLayer *)self.layer;
+    CAMetalLayer *layer = [CAMetalLayer layer];
+    self.picture = layer;
     layer.device = self.device;
     layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
     layer.framebufferOnly = YES;
+    layer.opaque = YES;
+    layer.magnificationFilter = kCAFilterLinear;
+    layer.minificationFilter = kCAFilterLinear;
+    [self.layer addSublayer:layer];
+    self.uploadFormat = MTLPixelFormatBGRA8Unorm;
+    self.pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    self.pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+    self.pass.colorAttachments[0].storeAction = MTLStoreActionStore;
     NSString *src = @"#include <metal_stdlib>\nusing namespace metal;\n"
-      "struct V { float4 pos [[position]]; float2 uv; };\n"
-      "vertex V vmain(uint i [[vertex_id]]) { float2 p = float2((i<<1)&2, i&2); V o; o.pos = float4(p*2-1, 0, 1); o.uv = float2(p.x, 1-p.y); return o; }\n"
-      "fragment float4 fmain(V in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) { return t.sample(s, in.uv); }";
+      "vertex float4 vmain(uint index [[vertex_id]]) { float2 point = float2((index<<1)&2, index&2); return float4(point*2-1, 0, 1); }\n"
+      "fragment float4 fmain(float4 pos [[position]], texture2d<float, access::read> image [[texture(0)]]) { return float4(image.read(uint2(pos.xy)).rgb, 1); }";
     NSError *err = nil;
     id<MTLLibrary> lib = [self.device newLibraryWithSource:src options:nil error:&err];
     MTLRenderPipelineDescriptor *desc = [MTLRenderPipelineDescriptor new];
@@ -151,55 +164,62 @@ static int16_t InputState(unsigned port, unsigned device, unsigned index, unsign
     desc.fragmentFunction = [lib newFunctionWithName:@"fmain"];
     desc.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
     self.pipeline = [self.device newRenderPipelineStateWithDescriptor:desc error:&err];
-    MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];
-    sd.minFilter = MTLSamplerMinMagFilterLinear; sd.magFilter = MTLSamplerMinMagFilterLinear;
-    self.sampler = [self.device newSamplerStateWithDescriptor:sd];
     self.backgroundColor = UIColor.blackColor;
   }
   return self;
 }
 - (void)layoutSubviews {
   [super layoutSubviews];
-  CAMetalLayer *layer = (CAMetalLayer *)self.layer;
-  CGFloat scale = self.window.screen.scale ?: 2;
-  layer.drawableSize = CGSizeMake(self.bounds.size.width * scale, self.bounds.size.height * scale);
+  if (self.frameSize.width && self.frameSize.height && !CGRectIsEmpty(self.bounds)) [self fitPicture];
+  self.needsPresent = YES;
+}
+- (void)didMoveToWindow {
+  [super didMoveToWindow];
+  self.needsPresent = YES;
+}
+- (void)fitPicture {
+  CGRect bounds = self.bounds;
+  CGSize size = self.frameSize;
+  CGFloat scale = MIN(bounds.size.width / size.width, bounds.size.height / size.height);
+  CGFloat width = size.width * scale, height = size.height * scale;
+  [CATransaction begin];
+  [CATransaction setDisableActions:YES];
+  self.picture.frame = CGRectMake(CGRectGetMidX(bounds) - width / 2, CGRectGetMidY(bounds) - height / 2, width, height);
+  if (!CGSizeEqualToSize(self.picture.drawableSize, size)) self.picture.drawableSize = size;
+  [CATransaction commit];
 }
 - (void)uploadPixels:(const void *)data width:(unsigned)w height:(unsigned)h pitch:(size_t)pitch {
-  if (!self.frameTexture || self.frameTexture.width != w || self.frameTexture.height != h) {
-    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:w height:h mipmapped:NO];
+  if (!self.uploadTexture || self.uploadTexture.width != w || self.uploadTexture.height != h ||
+      self.uploadTexture.pixelFormat != self.uploadFormat) {
+    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:self.uploadFormat width:w height:h mipmapped:NO];
     d.usage = MTLTextureUsageShaderRead;
-    self.frameTexture = [self.device newTextureWithDescriptor:d];
+    self.uploadTexture = [self.device newTextureWithDescriptor:d];
+  } else {
+    [self.uploadReader waitUntilCompleted];
   }
+  self.uploadReader = nil;
+  self.frameTexture = self.uploadTexture;
   [self.frameTexture replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0 withBytes:data bytesPerRow:pitch];
-  self.frameWidth = w; self.frameHeight = h;
 }
-- (void)present {
-  if (!self.frameTexture || !self.pipeline) return;
-  CAMetalLayer *layer = (CAMetalLayer *)self.layer;
-  id<CAMetalDrawable> drawable = [layer nextDrawable];
-  if (!drawable) return;
+- (void)presentIfNeeded {
+  if (!self.needsPresent || !self.frameTexture || !self.pipeline || !self.window || CGRectIsEmpty(self.bounds)) return;
+  if (!CGSizeEqualToSize(self.picture.drawableSize, self.frameSize) || CGRectIsEmpty(self.picture.frame))
+    [self fitPicture];
+  id<CAMetalDrawable> drawable = [self.picture nextDrawable];
+  if (!drawable || drawable.texture.width != self.frameSize.width || drawable.texture.height != self.frameSize.height) return;
   id<MTLCommandBuffer> cmd = [self.queue commandBuffer];
-  MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
-  pass.colorAttachments[0].texture = drawable.texture;
-  pass.colorAttachments[0].loadAction = MTLLoadActionClear;
-  pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
-  pass.colorAttachments[0].storeAction = MTLStoreActionStore;
-  id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:pass];
+  self.pass.colorAttachments[0].texture = drawable.texture;
+  id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:self.pass];
+  self.pass.colorAttachments[0].texture = nil;
+  if (!enc) return;
   [enc setRenderPipelineState:self.pipeline];
-  // aspect-fit viewport
-  CGSize ds = layer.drawableSize;
-  double srcAspect = self.frameHeight ? (double)self.frameWidth / self.frameHeight : 4.0 / 3;
-  double dstAspect = ds.width / ds.height;
-  MTLViewport vp = {0, 0, ds.width, ds.height, 0, 1};
-  if (dstAspect > srcAspect) { vp.width = ds.height * srcAspect; vp.originX = (ds.width - vp.width) / 2; }
-  else { vp.height = ds.width / srcAspect; vp.originY = (ds.height - vp.height) / 2; }
-  [enc setViewport:vp];
   [enc setFragmentTexture:self.frameTexture atIndex:0];
-  [enc setFragmentSamplerState:self.sampler atIndex:0];
   [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
   [enc endEncoding];
   [cmd presentDrawable:drawable];
   [cmd commit];
+  if (self.frameTexture == self.uploadTexture) self.uploadReader = cmd;
+  self.needsPresent = NO;
 }
 @end
 
@@ -207,6 +227,7 @@ static MetalView *g_metalView;
 static struct retro_hw_render_callback g_hwCallback;
 static struct retro_hw_render_interface_metal g_metalIface;
 static unsigned g_syncIndex;
+static double g_coreFPS;
 static void SetTexture(void *, void *texture) {
   g_metalView.frameTexture = (__bridge id<MTLTexture>)texture;
 }
@@ -230,7 +251,13 @@ static bool Environment(unsigned cmd, void *data) {
       *(const char **)data = path;
       return true;
     }
-    case RETRO_ENVIRONMENT_SET_PIXEL_FORMAT: return true;
+    case RETRO_ENVIRONMENT_SET_PIXEL_FORMAT: {
+      enum retro_pixel_format format = *(enum retro_pixel_format *)data;
+      if (format == RETRO_PIXEL_FORMAT_RGB565) g_metalView.uploadFormat = MTLPixelFormatB5G6R5Unorm;
+      else if (format == RETRO_PIXEL_FORMAT_XRGB8888) g_metalView.uploadFormat = MTLPixelFormatBGRA8Unorm;
+      else return false;
+      return true;
+    }
     case RETRO_ENVIRONMENT_GET_PREFERRED_HW_RENDER:
       *(unsigned *)data = RETRO_HW_CONTEXT_METAL; return true;
     case RETRO_ENVIRONMENT_SET_HW_RENDER: {
@@ -267,33 +294,40 @@ static bool Environment(unsigned cmd, void *data) {
     case RETRO_ENVIRONMENT_GET_MESSAGE_INTERFACE_VERSION: *(unsigned *)data = 1; return true;
     case RETRO_ENVIRONMENT_GET_DISK_CONTROL_INTERFACE_VERSION: *(unsigned *)data = 1; return true;
     case RETRO_ENVIRONMENT_GET_AUDIO_VIDEO_ENABLE: *(int *)data = 3; return true;
-    case RETRO_ENVIRONMENT_SET_GEOMETRY:
-    case RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO: return true;
+    case RETRO_ENVIRONMENT_SET_GEOMETRY: return true;
+    case RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO:
+      g_coreFPS = ((const struct retro_system_av_info *)data)->timing.fps;
+      return true;
     default: return false;
   }
 }
 
 static void VideoRefresh(const void *data, unsigned width, unsigned height, size_t pitch) {
-  if (!data) { [g_metalView present]; return; }
+  if (!data || !width || !height) return;
   if (data == RETRO_HW_FRAME_BUFFER_VALID) {
-    g_metalView.frameWidth = width; g_metalView.frameHeight = height;
-    [g_metalView present];
     g_syncIndex = (g_syncIndex + 1) % 3;
-    return;
+  } else {
+    [g_metalView uploadPixels:data width:width height:height pitch:pitch];
   }
-  [g_metalView uploadPixels:data width:width height:height pitch:pitch];
-  [g_metalView present];
+  g_metalView.frameSize = CGSizeMake(width, height);
+  g_metalView.needsPresent = YES;
 }
 
 // ---------- UI ----------
 @interface GameViewController : UIViewController
 @property (nonatomic, strong) CADisplayLink *link;
-@property (nonatomic) BOOL running;
+@property (nonatomic) BOOL visible, active;
+@property (nonatomic) double fps, frameCredit;
+@property (nonatomic) CFTimeInterval lastTarget;
 - (void)startGame:(NSString *)path;
 @end
 @implementation GameViewController
 - (void)viewDidLoad {
   [super viewDidLoad];
+  self.active = UIApplication.sharedApplication.applicationState == UIApplicationStateActive;
+  NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+  [center addObserver:self selector:@selector(resignActive:) name:UIApplicationWillResignActiveNotification object:nil];
+  [center addObserver:self selector:@selector(becomeActive:) name:UIApplicationDidBecomeActiveNotification object:nil];
   g_metalView = [[MetalView alloc] initWithFrame:self.view.bounds];
   g_metalView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
   [self.view addSubview:g_metalView];
@@ -303,6 +337,41 @@ static void VideoRefresh(const void *data, unsigned width, unsigned height, size
   back.frame = CGRectMake(16, 44, 44, 44);
   [back addTarget:self action:@selector(close) forControlEvents:UIControlEventTouchUpInside];
   [self.view addSubview:back];
+}
+- (void)updatePlayback {
+  if (!self.link) return;
+  BOOL paused = !self.visible || !self.active;
+  if (self.link.paused == paused) return;
+  self.link.paused = paused;
+  self.lastTarget = 0;
+  if (paused) {
+    if (g_queue) AudioQueuePause(g_queue);
+  } else {
+    g_metalView.needsPresent = YES;
+    if (g_queue) AudioQueueStart(g_queue, NULL);
+  }
+}
+- (void)viewDidAppear:(BOOL)animated {
+  [super viewDidAppear:animated];
+  self.visible = YES;
+  [self updatePlayback];
+}
+- (void)viewWillDisappear:(BOOL)animated {
+  [super viewWillDisappear:animated];
+  self.visible = NO;
+  [self updatePlayback];
+}
+- (void)resignActive:(NSNotification *)notification {
+  self.active = NO;
+  [self updatePlayback];
+  if (!self.link) return;
+  id<MTLCommandBuffer> marker = [g_metalView.queue commandBuffer];
+  [marker commit];
+  [marker waitUntilScheduled];
+}
+- (void)becomeActive:(NSNotification *)notification {
+  self.active = YES;
+  [self updatePlayback];
 }
 - (void)addButton:(NSString *)title bit:(int)bit x:(CGFloat)x y:(CGFloat)y {
   UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
@@ -356,18 +425,48 @@ static void VideoRefresh(const void *data, unsigned width, unsigned height, size
   if (g_hwCallback.context_reset) g_hwCallback.context_reset();
   struct retro_system_av_info av = {};
   retro_get_system_av_info(&av);
-  AudioStart(av.timing.sample_rate);
-  self.running = YES;
-  self.link = [CADisplayLink displayLinkWithTarget:self selector:@selector(frame)];
-  if (@available(iOS 15.0, *)) self.link.preferredFrameRateRange = CAFrameRateRangeMake(60, 60, 60);
+  AudioPrepare(av.timing.sample_rate);
+  g_coreFPS = av.timing.fps;
+  self.link = [CADisplayLink displayLinkWithTarget:self selector:@selector(frame:)];
+  self.link.paused = YES;
+  [self updateFrameRate];
+  [self updatePlayback];
   [self.link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
 }
-- (void)frame { if (self.running) retro_run(); }
+- (void)updateFrameRate {
+  if (!(g_coreFPS > 0 && g_coreFPS <= 120)) g_coreFPS = 60;
+  self.fps = g_coreFPS;
+  float preferred = fmin(60, fmax(1, round(self.fps)));
+  if (@available(iOS 15.0, *)) self.link.preferredFrameRateRange = CAFrameRateRangeMake(preferred, 60, preferred);
+}
+- (void)frame:(CADisplayLink *)link {
+  if (link != self.link || link.paused) return;
+  @autoreleasepool {
+    CFTimeInterval target = link.targetTimestamp;
+    if (!self.lastTarget || target < self.lastTarget || target - self.lastTarget > 0.1)
+      self.frameCredit = 1.5;
+    else
+      self.frameCredit += (target - self.lastTarget) * self.fps;
+    self.lastTarget = target;
+    unsigned frames = MIN((unsigned)self.frameCredit, 2u);
+    self.frameCredit = fmin(self.frameCredit - frames, 2.0);
+    for (unsigned frame = 0; frame < frames; frame++) retro_run();
+    if (self.fps != g_coreFPS) [self updateFrameRate];
+    [g_metalView presentIfNeeded];
+  }
+}
 - (void)close {
-  self.running = NO;
+  [NSNotificationCenter.defaultCenter removeObserver:self];
   [self.link invalidate];
+  self.link = nil;
   retro_unload_game();
   retro_deinit();
+  g_metalView = nil;
+  if (g_queue) {
+    AudioQueueDispose(g_queue, true);
+    g_queue = NULL;
+    g_audioHead = g_audioTail = 0;
+  }
   [self dismissViewControllerAnimated:YES completion:nil];
 }
 @end
