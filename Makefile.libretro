@@ -166,6 +166,7 @@ else ifeq ($(platform), osx)
    endif
 
 # iOS (SwanStation-15): static library the app links in, Metal renderer.
+# Deployment target iOS 15.2 (keep in sync with ios/Info.plist and ios/build.sh).
 else ifeq ($(platform), ios)
    TARGET         := $(TARGET_NAME)_libretro_ios.a
    STATIC_LINKING := 1
@@ -174,8 +175,8 @@ else ifeq ($(platform), ios)
    WITH_MMAP_FASTMEM := 1
    HAVE_METAL     := 1
    IOS_SDK := $(shell xcrun --sdk iphoneos --show-sdk-path)
-   FLAGS += -target arm64-apple-ios15.6 -isysroot $(IOS_SDK) -DHAVE_METAL=1
-   LDFLAGS += -target arm64-apple-ios15.6 -isysroot $(IOS_SDK)
+   FLAGS += -target arm64-apple-ios15.2 -isysroot $(IOS_SDK) -DHAVE_METAL=1
+   LDFLAGS += -target arm64-apple-ios15.2 -isysroot $(IOS_SDK)
 
 # Windows (MinGW / MSYS2 / cross gcc)
 else ifeq ($(platform), win)

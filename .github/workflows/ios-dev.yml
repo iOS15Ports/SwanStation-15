@@ -27,6 +27,15 @@ jobs:
             echo "::error title=iOS build failed::$(grep -E 'error:|Error [0-9]|Undefined|ld:' build.txt | head -n 60 | cut -c1-240 | sed 's/%/%25/g' | awk '{ printf "%s%%0A", $0 }')"
           fi
           exit "$rc"
+      - name: Verify iOS 15.2 minimum (single ipa)
+        run: |
+          test "$(find build -name '*.ipa' | wc -l | tr -d ' ')" = "1"
+          unzip -p build/SwanStation-15.ipa Payload/SwanStation-15.app/Info.plist > /tmp/SwanStation-Info.plist
+          test "$(/usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' /tmp/SwanStation-Info.plist)" = "15.2"
+          unzip -p build/SwanStation-15.ipa Payload/SwanStation-15.app/SwanStation-15 > /tmp/SwanStation-15-bin
+          otool -l /tmp/SwanStation-15-bin | grep -A5 LC_BUILD_VERSION
+          otool -l /tmp/SwanStation-15-bin | grep -Eq 'minos[[:space:]]+15\.2([[:space:]]|$)'
+          ls -l build/SwanStation-15.ipa
       - name: Publish dev prerelease (ipa only)
         env:
           GH_TOKEN: ${{ github.token }}

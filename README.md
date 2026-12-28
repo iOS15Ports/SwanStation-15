@@ -1,4 +1,6 @@
 # SwanStation - PlayStation 1, aka. PSX Emulator
+
+> SwanStation-15 (this fork): iOS/iPadOS 15.2 or later, arm64, native Metal frontend in `ios/`; the rolling `dev` prerelease carries a single `SwanStation-15.ipa`. Upstream: [libretro/swanstation](https://github.com/libretro/swanstation).
 [Features](#features) | [System Requirements](#system-requirements) | [Disclaimers](#disclaimers)
 
 SwanStation is a hard fork and open-source Libretro core implementation of DuckStation, which is an emulator of the Sony PlayStation(TM) console, focusing on playability, speed, and long-term maintainability. The goal is to be as accurate as possible while maintaining performance suitable for low-end devices. "Hack" options are discouraged, the default configuration should support all playable games with only some of the enhancements having compatibility issues.

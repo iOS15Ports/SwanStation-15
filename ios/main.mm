@@ -1,4 +1,8 @@
 // SwanStation-15: minimal iOS frontend for the SwanStation libretro core.
+// Deployment target iOS 15.2: the newest unguarded APIs are UTType /
+// UIDocumentPickerViewController content types (iOS 14); Metal/CAMetalLayer,
+// GameController and AudioQueue are far older, and CADisplayLink
+// preferredFrameRateRange (iOS 15) is @available-guarded below.
 // Native Metal presentation (RETRO_HW_CONTEXT_METAL), software fallback,
 // touch pad + MFi controller, AudioQueue output, document import.
 #import <UIKit/UIKit.h>
